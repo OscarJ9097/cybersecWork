@@ -106,13 +106,15 @@ import sys
 import threading
 import requests
 import traceback
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+import hashlib
+
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 # ===========================================================================
 # TODO: Add any imports you need here.
@@ -288,6 +290,8 @@ class MessagingClient:
         # <your key generation here>
         myPriv = X25519PrivateKey.generate()
         myPub = myPriv.public_key()
+        sigPriv = Ed25519PrivateKey.generate()
+        sigPub = sigPriv.public_key()
         # 2. Store everything in self.state as JSON-friendly values.
         #    Private keys are saved as base64 text with b64e(...) and rebuilt
         #    by load_keys. 
@@ -296,7 +300,8 @@ class MessagingClient:
         temp = b64e(temp)
         self.state.update({
             "identity_priv": temp,      # b64e(...) of each long-term private key
-            "public_info": {"publicKey":b64e(myPub.public_bytes_raw())},        # the public values others need (public keys, etc.)
+            "sigPriv": b64e(sigPriv.private_bytes_raw()),
+            "public_info": {"publicKey":b64e(myPub.public_bytes_raw()),"sigPub":b64e(sigPub.public_bytes_raw())},        # the public values others need (public keys, etc.)
             "peers": {},              # a dictionary storing the verified public information of other peers you have connected to
             "keys": {},               # a dictionary storing the shared key you have agreed with each peer (as b64e text)
         })
@@ -305,7 +310,7 @@ class MessagingClient:
         #    which must never change for this user. Think about how another
         #    user, given this ID, could check that keys claiming to be yours
         #    really are (see verify_contact_keys).
-        self.state["client_id"] = os.urandom(16).hex()   # <set this>
+        self.state["client_id"] = hashlib.sha256(sigPub.public_bytes_raw()).digest()[:16].hex()   # <set this>
 
         # 4. Rebuild the key objects (and run on every later start too).
         self.load_keys()
@@ -331,11 +336,11 @@ class MessagingClient:
         # self.<your key> = ...
 
         self.privKey = X25519PrivateKey.from_private_bytes(b64d(self.state["identity_priv"]))
-
+        self.sigPriv = Ed25519PrivateKey.from_private_bytes(b64d(self.state["sigPriv"]))
         # 3. If your other methods need the matching public keys handy (for
         #    example to build public_info or to compute the client ID), you can
         #    derive and store those here too.
-        pass
+        
         #raise NotImplementedError("TODO: load_keys")
 
 
@@ -386,14 +391,16 @@ class MessagingClient:
         # 1. Produce whatever proves this request came from you, using your
         #    long-term key(s) loaded in load_keys. Think about what stops
         #    someone replaying a copy of it later.
+        nonce = os.urandom(12)
+        sig = self.sigPriv.sign(body+path.encode("UTF-8")+method.encode("UTF-8")+nonce)
 
         # 2. Return it as headers (a dict of strings). Header values must be
         #    strings, so use b64e(...) for any bytes. Include whatever
         #    get_caller needs to identify you and check the proof.
         
-        return {"clientID":self.client_id}
+        return {"clientID":self.client_id,"signature":b64e(sig),"nonce":b64e(nonce)}
     
-        raise NotImplementedError("TODO: auth_headers")
+        
 
     # ----------------------------------------------------------------------
     # PROVIDED - MAY MODIFY: connecting
@@ -467,10 +474,12 @@ class MessagingClient:
         # 2. Check it really belongs to peer_id. Think about how peer_id relates
         #    to the keys (this is the check you designed in create_identity).
         #    Raise SecurityError if the check fails.
-
+        if hashlib.sha256(b64d(record["public_info"]["sigPub"])).digest()[:16].hex() != peer_id: 
+                raise SecurityError
+        
         # 3. Return the verified public information.
         return record
-        raise NotImplementedError("TODO: verify_contact_keys")
+        
 
 
     def agree_key(self, peer_id: str, peer_info: dict) -> bytes:
