@@ -115,6 +115,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
 
 # ===========================================================================
 # TODO: Add any imports you need here.
@@ -134,7 +135,7 @@ POLL_INTERVAL = 1.0   # seconds between mailbox checks
 # setup_server_security.
 # ===========================================================================
 
-URL_SCHEME = "http"
+URL_SCHEME = "https"
 
 
 
@@ -298,10 +299,14 @@ class MessagingClient:
         # public_info holds ONLY public values: it is sent to the server and to other users.
         temp = myPriv.private_bytes_raw()
         temp = b64e(temp)
+
+    
+        sig = sigPriv.sign(name.encode("UTF-8")+myPub.public_bytes_raw()+sigPub.public_bytes_raw())
+
         self.state.update({
             "identity_priv": temp,      # b64e(...) of each long-term private key
             "sigPriv": b64e(sigPriv.private_bytes_raw()),
-            "public_info": {"publicKey":b64e(myPub.public_bytes_raw()),"sigPub":b64e(sigPub.public_bytes_raw())},        # the public values others need (public keys, etc.)
+            "public_info": {"publicKey":b64e(myPub.public_bytes_raw()),"sigPub":b64e(sigPub.public_bytes_raw()),"infoSig":b64e(sig)},        # the public values others need (public keys, etc.)
             "peers": {},              # a dictionary storing the verified public information of other peers you have connected to
             "keys": {},               # a dictionary storing the shared key you have agreed with each peer (as b64e text)
         })
@@ -369,9 +374,9 @@ class MessagingClient:
 
         # 2. Return the option that points requests at it, for example a dict like {"verify": "<the file name>"}. 
         #    Return {} if your design needs nothing extra.
-        raise NotImplementedError("TODO: server_options")
+        
         """
-        return {}
+        return {"verify": "server_cert.pem"}
 
     def auth_headers(self, method: str, path: str, body: bytes) -> dict:
         """
@@ -456,6 +461,8 @@ class MessagingClient:
     # You may add helper functions in this section.
     # ----------------------------------------------------------------------
 
+    
+    
 
     def verify_contact_keys(self, peer_id: str, record: dict) -> dict:
         """
@@ -469,13 +476,22 @@ class MessagingClient:
         server just echoes back the ID you asked for, so checking
         record["client_id"] == peer_id proves nothing.
         """
+
+        
+
+        try:
+            Ed25519PublicKey.from_public_bytes(b64d(record["public_info"]["sigPub"])).verify(b64d(record["public_info"]["infoSig"]), record["name"].encode("UTF-8")+b64d(record["public_info"]["publicKey"])+b64d(record["public_info"]["sigPub"]))
+        except InvalidSignature:
+            raise SecurityError
+        if hashlib.sha256(b64d(record["public_info"]["sigPub"])).digest()[:16].hex() != peer_id: 
+            raise SecurityError
+        
         # 1. Pull the public information out of the record.
 
         # 2. Check it really belongs to peer_id. Think about how peer_id relates
         #    to the keys (this is the check you designed in create_identity).
         #    Raise SecurityError if the check fails.
-        if hashlib.sha256(b64d(record["public_info"]["sigPub"])).digest()[:16].hex() != peer_id: 
-                raise SecurityError
+        
         
         # 3. Return the verified public information.
         return record
@@ -580,7 +596,10 @@ class MessagingClient:
         # 2. Decrypt and check the message with that key. If the authentication
         #    check fails (the message was changed in transit), raise
         #    SecurityError.
-        recovered = AESGCM(sharedKey).decrypt(b64d(envelope["nonce"]), b64d(envelope["text"]), None).decode("UTF-8")
+        try:
+            recovered = AESGCM(sharedKey).decrypt(b64d(envelope["nonce"]), b64d(envelope["text"]), None).decode("UTF-8")
+        except:
+            raise SecurityError
         # 3. Return the recovered text.
         return(recovered)
         

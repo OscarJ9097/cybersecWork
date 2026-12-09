@@ -90,12 +90,20 @@ import base64
 import json
 import threading
 import hashlib
+import ssl
+import datetime
+import ipaddress
+import sys
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import hashes, serialization
 
 # ===========================================================================
 # TODO: Add any imports you need here.
@@ -202,8 +210,55 @@ def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTT
     #    the public part (see the client's server_options).
 
     # 3. Wrap httpd so the connection is protected, and return it.
+
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("server_cert.pem", "server_key.pem")
+    except:
+        cert_path="server_cert.pem"
+        key_path="server_key.pem"
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    
+        # The subject and issuer are the same (self-signed).
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+    
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=365))
+            # Subject Alternative Name must include localhost so clients accept it.
+            .add_extension(
+                x509.SubjectAlternativeName([
+                    x509.DNSName(host),
+                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                ]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+    
+        # Write the private key (owner-only) and the certificate.
+        with open(key_path, "wb") as f:
+            f.write(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ))
+        with open(cert_path, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        print(f"wrote {cert_path} and {key_path} (valid for {host})")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("server_cert.pem", "server_key.pem")
+
+    
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
     return(httpd)
-    raise NotImplementedError("TODO: setup_server_security")
+    
 
 
 # ===========================================================================
@@ -248,17 +303,18 @@ def get_caller(req: Request) -> str:
     # 3. If the proof is valid, return the client ID. If anything is missing or
     #    fails, raise APIError(401). You may add endpoints to ROUTES if your
     #    design needs them.
-    clientID = req.headers["clientID"]
+    with LOCK:
+        clientID = req.headers["clientID"]
 
-    if clientID  not in USERS:
-        raise APIError(401)
+        if clientID  not in USERS:
+            raise APIError(401)
+            
+        if hashlib.sha256(b64d(USERS[clientID]["public_info"]["sigPub"])).digest()[:16].hex() != clientID: 
+            raise APIError(401)
+
         
-    if hashlib.sha256(b64d(USERS[clientID]["public_info"]["sigPub"])).digest()[:16].hex() != clientID: 
-        raise APIError(401)
-
-    
-    if not verify(Ed25519PublicKey.from_public_bytes(b64d(USERS[clientID]["public_info"]["sigPub"])), req.raw_body+req.path.encode("UTF-8")+req.method.encode("UTF-8")+b64d(req.headers["nonce"]), b64d(req.headers["signature"])):
-        raise APIError(401)
+        if not verify(Ed25519PublicKey.from_public_bytes(b64d(USERS[clientID]["public_info"]["sigPub"])), req.raw_body+req.path.encode("UTF-8")+req.method.encode("UTF-8")+b64d(req.headers["nonce"]), b64d(req.headers["signature"])):
+            raise APIError(401)
 
     return clientID
     
